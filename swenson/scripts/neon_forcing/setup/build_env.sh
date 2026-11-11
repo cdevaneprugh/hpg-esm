@@ -1,10 +1,12 @@
 #!/bin/bash
 # Build the `neon-forcing` conda env for the NCAR-NEON CLM forcing pipeline:
 # solve the env, source-install the 10 R packages on no conda channel, smoke-test.
-# Run on a node WITH internet egress + CPU/time headroom (login-node process limits
-# can kill long compiles). Prefer an interactive dev session:
-#   srun --partition=hpg-dev --cpus-per-task=4 --mem=16gb --time=02:00:00 --pty bash
-# Usage:  bash build_env.sh
+# Needs internet access and some CPU time for the source compiles (on an HPC
+# cluster, run it in an interactive compute session rather than on a login node,
+# where process limits can kill long compiles).
+# Prerequisites: conda on PATH; no system compiler modules loaded (the build
+#   uses conda's own toolchain, and a system gcc on PATH can leak into it).
+# Usage:  bash scripts/neon_forcing/setup/build_env.sh
 set -euo pipefail
 
 ENV_NAME="neon-forcing"
@@ -13,16 +15,17 @@ ENV_NAME="neon-forcing"
 PROJ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_YML="${PROJ_DIR}/environment.yml"
 INSTALL_R="${PROJ_DIR}/install_source_pkgs.R"
-export NCAR_NEON_DIR="${NCAR_NEON_DIR:-/blue/gerber/cdevaneprugh/ncar-neon}"
+# NCAR-NEON fork: git submodule at the repo root by default (setup/ -> neon_forcing/
+# -> scripts/ -> repo root); override with NCAR_NEON_DIR.
+REPO_ROOT="$(cd "${PROJ_DIR}/../../.." && pwd)"
+export NCAR_NEON_DIR="${NCAR_NEON_DIR:-${REPO_ROOT}/NCAR-NEON}"
 
-# clean module state: no lmod compiler/lib may leak into the solve or the compiles
-module purge
-module load conda 2>/dev/null
+command -v conda >/dev/null 2>&1 || { echo "ERROR: conda not found on PATH"; exit 1; }
 
 [[ -f "${ENV_YML}"   ]] || { echo "ERROR: missing ${ENV_YML}";   exit 1; }
 [[ -f "${INSTALL_R}" ]] || { echo "ERROR: missing ${INSTALL_R}"; exit 1; }
 [[ -d "${NCAR_NEON_DIR}/gapFilling/pack/NEON.gf" ]] || {
-  echo "ERROR: NEON.gf not found under ${NCAR_NEON_DIR}; clone NCAR-NEON there first."; exit 1; }
+  echo "ERROR: NEON.gf not found under ${NCAR_NEON_DIR}; run 'git submodule update --init' or set NCAR_NEON_DIR."; exit 1; }
 
 echo "=== [1/3] Create/update env '${ENV_NAME}' (strict channel priority) ==="
 if conda env list | awk '{print $1}' | grep -qx "${ENV_NAME}"; then
@@ -42,7 +45,7 @@ export R_MAKEVARS_USER="${PROJ_DIR}/Makevars.conda"
 export R_ENVIRON_USER=/dev/null
 unset R_LIBS_USER R_LIBS 2>/dev/null || true
 
-# audit -- MUST print x86_64-conda-linux-gnu-*, not /apps/... or /usr/bin/...
+# check -- these MUST print x86_64-conda-linux-gnu-*, not a system compiler path
 echo "R library : $(Rscript -e 'cat(.libPaths()[1])')"
 echo "CC  : $(R CMD config CC)"; echo "CXX : $(R CMD config CXX)"; echo "FC  : $(R CMD config FC)"
 

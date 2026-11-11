@@ -55,7 +55,8 @@ stopifnot(have("eddy4R.qaqc"))
 
 # 4) NEON.gf -- local package from the clone (hard dep robustbase is conda-provided)
 if (!have("NEON.gf")) {
-  neon_gf <- file.path(Sys.getenv("NCAR_NEON_DIR", "/blue/gerber/cdevaneprugh/ncar-neon"),
+  # NCAR_NEON_DIR is exported by build_env.sh (default: <repo root>/NCAR-NEON)
+  neon_gf <- file.path(Sys.getenv("NCAR_NEON_DIR", "NCAR-NEON"),
                        "gapFilling", "pack", "NEON.gf")
   stopifnot(dir.exists(neon_gf))
   message("== NEON.gf (install_local) ==")

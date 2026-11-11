@@ -1,35 +1,47 @@
 #!/usr/bin/env Rscript
 # =============================================================================
 # download_raw.R -- raw NEON tower download for the OSBS forcing pipeline
-# (Phase I, Stage 1). Runs ON HiPerGator: a NEON API token lifts the /data/ 403
-# from HPG (phases/I-neon-forcing.md Research note 12), so the raw pull runs on a
-# compute node -- no off-HPG laptop, no Globus. The resulting DirDnld/ is read in
-# place by the offline flow.api.clm.R run.
+# (step 1 of 2). Downloads the NEON tower products that NCAR-NEON's
+# flow.api.clm.R consumes into a local archive (DIRDNLD); step 2 runs
+# flow.api.clm.R offline against that archive. Idempotent: products already
+# present are skipped.
 #
-# License: MIT (hpg-esm-tools). Our own driver code -- it only *calls* NEON's
-# neonUtilities package; it does not copy or modify NEON (AGPL) source.
+# This is driver code only: it calls NEON's neonUtilities package and does
+# not copy or modify NEON (AGPL) source.
 #
-# Requires: the `neon-forcing` conda env (neonUtilities >= 2.4.0) + a NEON API
-#   token in $NEON_TOKEN. Invoke from a SLURM wrapper that does
-#   `module load conda && conda activate neon-forcing`.
+# Requires: the forcing conda environment (setup/environment.yml, built with
+#   setup/build_env.sh; neonUtilities >= 2.4.0). A NEON API token in
+#   $NEON_TOKEN is optional, but some networks (e.g. some HPC clusters) get
+#   HTTP 403 from NEON's /data/ endpoint without one; tokens are free from a
+#   NEON user account.
 #
-# Before the full pull, run the phases/I-neon-forcing.md 12.4 test ladder
-#   (connectivity gate -> real-tool smoke -> exact-size manifest -> EC probe ->
-#   timing). The zipped download is ~11 GB (confirmed 2026-08-14; the 12.4 manifest's
-#   22.6 GB is the UNCOMPRESSED /data/ sum, ~2x the zips). /blue has the space.
+# Size: the full 2016-08 .. 2025-06 pull is ~11 GB of zips (~22.6 GB
+#   uncompressed).
+#
+# Usage (from the repository root):
+#   Rscript scripts/neon_forcing/download_raw.R
+#   NEON_START=2018-01 NEON_END=2018-12 Rscript scripts/neon_forcing/download_raw.R
 # =============================================================================
 
-## ---- CONFIG (edit these) --------------------------------------------------
+## ---- repository root (two levels above this script's directory) ------------
+script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+REPO_ROOT  <- if (length(script_arg)) {
+  normalizePath(file.path(dirname(sub("^--file=", "", script_arg[1])), "..", ".."))
+} else {
+  getwd()                                         # fallback: run from the repo root
+}
+
+## ---- CONFIG (edit these, or set the environment variables) ------------------
 SITE     <- "OSBS"                                # NEON site (domain D03)
-DIRDNLD  <- Sys.getenv("NEON_DIRDNLD",            # shared on-HPG archive (Option B); wrapper may override
-  "/blue/gerber/earth_models/neon/raw/OSBS")      #   flow.api.clm.R reads filesToStack<num>/ in place
-START    <- Sys.getenv("NEON_START", "2016-08")   # first month (precip-limited full record); wrapper may scope
-END      <- Sys.getenv("NEON_END",   "2025-06")   # last month (RELEASE-2026 released cut); wrapper may scope
+DIRDNLD  <- Sys.getenv("NEON_DIRDNLD",            # local raw archive; flow.api.clm.R reads
+  file.path(REPO_ROOT, "data", "neon_raw", SITE)) #   filesToStack<num>/ from here in place
+START    <- Sys.getenv("NEON_START", "2016-08")   # first month (precip-limited full record)
+END      <- Sys.getenv("NEON_END",   "2025-06")   # last month (RELEASE-2026 released cut)
 RELEASE  <- "RELEASE-2026"                        # released data only ...
 PROVIS   <- FALSE                                 # ... exclude provisional (a moving target)
 PACK     <- "basic"                               # matches flow.api.clm.R  Pack <- "basic"
-TOKEN    <- Sys.getenv("NEON_TOKEN", "")          # NEON API token -- REQUIRED on HPG: lifts the
-                                                  #   /data/ 403 (phases/I 12). export NEON_TOKEN.
+TOKEN    <- Sys.getenv("NEON_TOKEN", "")          # NEON API token -- optional; needed where
+                                                  #   NEON's /data/ endpoint returns 403
 
 # The products flow.api.clm.R consumes, CORRECTED for verified OSBS availability:
 #   - DP1.00006.001 (the script's coded secondary precip) DROPPED: 0 months at OSBS.
@@ -92,4 +104,4 @@ message("\nTotal in ", DIRDNLD, ": ", sz, "  (expected ~11 GB)")
 message("Note: 0 zips for a product means it is unavailable at ", SITE,
         " for this window/release -- expected only if a product was mis-listed.")
 message("Next: run flow.api.clm.R offline against ", DIRDNLD,
-        " (Option B; see phases/I-neon-forcing.md §10).")
+        " (see scripts/neon_forcing/README.md).")

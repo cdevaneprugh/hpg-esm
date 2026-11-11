@@ -26,7 +26,7 @@ dependencies:
   # === R interpreter (ABI anchor) -- pin 4.2 to get precompiled ff/ffbase ===
   - r-base=4.2.*
 
-  # === conda-forge toolchain (NOT lmod gcc) -- ABI-matched to conda's r-base ===
+  # === conda-forge toolchain (not a system gcc) -- ABI-matched to conda's r-base ===
   - gcc_linux-64
   - gxx_linux-64
   - gfortran_linux-64

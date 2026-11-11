@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-splice_2017_precip.py -- recover the 2017 precip gap from the secondary gauge (Phase I).
+splice_2017_precip.py -- recover the 2017 precip gap from the secondary gauge.
 
 NEON's primary rain gauge at OSBS (weighing gauge, DP1.00044) was physically down for
 2017 Jul-Dec (all rows NA, NEON finalQF=1), so the generated forcing carries missing
@@ -30,9 +30,12 @@ Safety: pristine copies of the six files are saved under atm/pre_splice_backup/ 
 write (never overwritten on re-run). Idempotent: once spliced the -9999 positions are gone,
 so a re-run is a no-op.
 
-Env: ctsm (python 3.12 / numpy / netCDF4).
-Run:  python splice_2017_precip.py            # DRY RUN: report what would change
-      python splice_2017_precip.py --apply     # write the six files in place
+Env: the main Python environment (numpy, netCDF4).
+Paths: forcing files under <repo root>/data/datm/neon_OSBS/custom/OSBS/atm/; the raw
+tipping-bucket tables under $NEON_DIRDNLD (default <repo root>/data/neon_raw/OSBS),
+the same archive download_raw.R writes.
+Run:  python scripts/neon_forcing/splice_2017_precip.py            # DRY RUN: report what would change
+      python scripts/neon_forcing/splice_2017_precip.py --apply    # write the six files in place
 Exits 0 on success, 1 if any fill position could not be filled.
 """
 
@@ -51,10 +54,10 @@ from pathlib import Path
 import netCDF4
 import numpy as np
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-SWENSON = SCRIPT_DIR.parent.parent
-ATM_DIR = SWENSON / "data/datm/neon_OSBS/custom/OSBS/atm"
-RAW_TIP = Path("/blue/gerber/earth_models/neon/raw/OSBS/filesToStack00045")
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+ATM_DIR = REPO_ROOT / "data/datm/neon_OSBS/custom/OSBS/atm"
+RAW_DIR = Path(os.environ.get("NEON_DIRDNLD", REPO_ROOT / "data/neon_raw/OSBS"))
+RAW_TIP = RAW_DIR / "filesToStack00045"
 
 GAP_MONTHS = ["2017-07", "2017-08", "2017-09", "2017-10", "2017-11", "2017-12"]
 FILL = -9999.0

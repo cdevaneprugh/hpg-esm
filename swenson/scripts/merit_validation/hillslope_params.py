@@ -10,6 +10,10 @@ Cross-referenced against Swenson's originals:
   - representative_hillslope.py: calc_width_parameters, _fit_polynomial
   - terrain_utils.py: SpecifyHandBounds, set_aspect_to_hillslope_mean_serial, TailIndex
   - geospatial_utils.py: quadratic
+
+Line references of the form "rh:N" and "tu:N" point to representative_hillslope.py
+and terrain_utils.py in Swenson's Representative_Hillslopes repository
+(https://github.com/swensosc/Representative_Hillslopes).
 """
 
 import numpy as np
@@ -146,29 +150,24 @@ def compute_hand_bins_tai_focused(
     raw_hand_min: float,
     raw_hand_max: float,
 ) -> np.ndarray:
-    """Phase E.5 24-bin TAI-focused raw-HAND bin scheme (locked 2026-05-04).
+    """24-bin TAI-focused raw-HAND bin scheme used for the OSBS hillslope file.
 
     Returns 25 hand-tuned edges (24 bins) spanning the trimmed raw-HAND
     distribution, with the outermost edges set dynamically to the run's
     Q01/Q99 cutoffs. Asymmetric tilt: 12 flood-zone bins (raw HAND < 0)
     and 12 upland bins (raw HAND > 0). The 0.25 m floor in the TAI core
     is set by the LIDAR 2-sigma distinguishability rule for NEON
-    DP3.30024.001 (sigma(raw_hand) ~ 0.12 m at OSBS); the smooth width
-    progression 0.25 -> 0.5 -> 1.0 -> 2.0 -> 7.0 m mirrors the DOE BER
-    framing that TAI process gradients attenuate gradually upland.
+    DP3.30024.001 (estimated sigma(raw_hand) ~ 0.12 m at OSBS, so
+    2 sigma ~ 0.24 m, rounded to 0.25 m); the smooth width progression
+    0.25 -> 0.5 -> 1.0 -> 2.0 -> 7.0 m follows the DOE BER framing that
+    terrestrial-aquatic-interface (TAI) process gradients attenuate
+    gradually upland.
 
-    Internal edges are hard-coded from the diagnostic at
-    output/osbs/2026-05-04_bin_schemes/setup_working.png. Pending PI
-    review; iterate by editing this list.
-
-    See:
-      - phases/E.5-bin-redesign.md "Working bin scheme" subsection for
-        the per-bin density table and design rationale.
-      - phases/E.5-bin-redesign.md "Bin minimum width" subsection for
-        the LIDAR error budget that motivates the 0.25 m floor.
-      - docs/lake-column-ctsm-audit.md Section 6.9 for the filter
-        recipe that produces the trimmed raw_hand population fed to
-        this binning step.
+    The internal edges are fixed values chosen from the OSBS raw-HAND
+    distribution; adapting the scheme to another site means editing this
+    list. The input population is raw HAND after removing NWI water,
+    stream pixels, and the Q01/Q99 tails (see run_pipeline.py, Step 5a).
+    Full rationale: the "HAND Binning and Lake Column" documentation page.
 
     Parameters
     ----------

@@ -5,41 +5,44 @@ OSBS Hillslope Pipeline
 Computes representative hillslope parameters from 1m NEON LIDAR data for OSBS
 using the Swenson & Lawrence (2025) methodology. Produces a CTSM-compatible
 NetCDF with 25 hillslope columns: 1 lake column at chain index 1 + 24 land
-bins (1 aspect x 24 HAND bins, raw-HAND scheme with Q01/Q99 trim, locked
-Phase E.5 design 2026-05-04).
+bins (1 aspect x 24 HAND bins, raw-HAND scheme with Q01/Q99 trim).
 
 The processing algorithm follows merit_regression.py (the validated source of
 truth), adapted for UTM CRS using shared modules:
   - spatial_scale.py: FFT-based characteristic length scale
   - hillslope_params.py: Binning, trapezoidal fit, width computation
 
-Phase decisions baked in:
-  - Phase A: pgrid compute_hand() is UTM-aware
-  - Phase B: Full 1m resolution, no subsampling (64GB sufficient)
-  - Phase C: min_wavelength=20m filters k^2 micro-topographic artifact in FFT
-  - Phase E: NEON DP3.30025.001 slope/aspect replaces pgrid computation
-  - Phase E.5: Q01/Q99 raw-HAND trim with true discard, 24-bin TAI-focused
-    scheme on raw_hand = hand - (flooded_orig - pit_filled), explicit
-    channel/water-mask filter, lake column at chain index 1.
+Design choices built in:
+  - HAND and DTND come from the pysheds fork's UTM-aware compute_hand()
+    (Euclidean distances in a projected CRS).
+  - Full 1 m resolution, no subsampling (peak memory ~24 GiB on the
+    90-tile domain; plan for 64 GB).
+  - The FFT peak fit excludes wavelengths below 20 m (MIN_WAVELENGTH),
+    which removes the k^2 micro-topographic artifact of the Laplacian
+    spectrum at 1 m.
+  - Slope and aspect are read from NEON DP3.30025.001, not computed.
+  - Raw HAND = hand - (flooded_orig - pit_filled), trimmed by true discard
+    of the Q01/Q99 tails, binned with a 24-bin TAI-focused scheme after an
+    explicit stream/water-mask filter; the NWI open water forms a lake
+    column at chain index 1.
+
+Line references of the form "rh:N" and "tu:N" point to representative_hillslope.py
+and terrain_utils.py in Swenson's Representative_Hillslopes repository.
 
 Configuration:
     Set MOSAIC_DIR below to select the input mosaics (DTM, slope, aspect):
-      - Production (default): data/mosaics/production/ (90 tiles, R4C5-R12C14)
+      - Production (default): data/mosaics/production/ (90 tiles, R4C5-R12C14),
+        built by scripts/data_processing/stitch_mosaic.py and
+        generate_water_mask.py
       - Smoke test: point individual paths at single NEON tiles (R6C10)
     The mosaics must be contiguous (no nodata pixels).
-
-References:
-    phases/E.5-bin-redesign.md  - Outlier strategy, bin layout, LIDAR error
-                                  budget, working scheme rationale.
-    docs/lake-column-ctsm-audit.md  - Lake column parameters (Sections 5.1-5.5,
-                                      5.2.1) and pixel filter recipe (6.9).
 
 Usage:
     python scripts/osbs/run_pipeline.py
 
 Environment variables:
     OUTPUT_DESCRIPTOR: Label for output directory (default: "production")
-    PYSHEDS_FORK: Path to pysheds fork
+    PYSHEDS_DIR: Path to the pysheds fork (default: <repo root>/pysheds)
 """
 
 import json
@@ -57,9 +60,12 @@ import numpy as np
 import rasterio
 from pyproj import Proj as PyprojProj
 
-# Add pysheds fork to path
-pysheds_fork = os.environ.get("PYSHEDS_FORK", "/blue/gerber/cdevaneprugh/pysheds_fork")
-sys.path.insert(0, pysheds_fork)
+# Repository root (the directory that holds scripts/ and data/)
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+# Add the pysheds fork to the path (git submodule at the repo root by default)
+PYSHEDS_DIR = os.environ.get("PYSHEDS_DIR", str(REPO_ROOT / "pysheds"))
+sys.path.insert(0, PYSHEDS_DIR)
 
 from pysheds.pgrid import Grid  # noqa: E402
 
@@ -81,30 +87,28 @@ from spatial_scale import identify_spatial_scale_laplacian_dem  # noqa: E402
 # =============================================================================
 
 # Pipeline configuration
-PIXEL_SIZE = 1.0  # meters (Phase B: full 1m resolution, no subsampling)
-MIN_WAVELENGTH = 20  # meters (Phase C: filters k^2 micro-topographic artifact)
+PIXEL_SIZE = 1.0  # meters (full 1 m resolution, no subsampling)
+MIN_WAVELENGTH = 20  # meters (FFT fit window lower bound; excludes the k^2 micro-topographic artifact)
 NODATA_VALUE = -9999  # standardized nodata sentinel
 NODATA_THRESHOLD = -9000  # threshold for valid data detection in GeoTIFFs
 DIRMAP = (64, 128, 1, 2, 4, 8, 16, 32)  # D8 flow direction mapping
 SMALLEST_DTND_M = 1.0  # Swenson rh:699-700 — minimum DTND clamp
 
-# Hillslope binning (Phase E.5: 24 land bins + 1 lake column = 25 total)
+# Hillslope binning (24 land bins + 1 lake column = 25 total)
 #
 # Land bins: 1 aspect x 24 raw-HAND bins, hand-tuned TAI-focused scheme
-# (12 FZ + 12 upland, 0.25 m floor in TAI core, smooth 2x width
-# progression outward). Outermost edges set dynamically to Q01/Q99 of
-# the cleaned land population per run; expected ~-6.35 m / +17.02 m on
-# the production domain (values from file c260505, post-E.6).
+# (12 flood-zone + 12 upland, 0.25 m floor in the TAI core, smooth 2x
+# width progression outward). Outermost edges set dynamically to Q01/Q99
+# of the cleaned land population per run; ~-6.35 m / +17.02 m on the
+# production domain.
 #
 # Lake column: prepended at chain index 1 with hill_elev = -6.0 m
-# (chain-bookkeeping value, see audit Section 5.2.1). Land columns
+# (a chain-bookkeeping value, not a physical lake depth). Land columns
 # shift up: former col 1 (lowest land bin) becomes col 2, ..., col 24
 # becomes col 25.
 #
-# See:
-#   - phases/E.5-bin-redesign.md "Working bin scheme" subsection
-#   - docs/lake-column-ctsm-audit.md Sections 5.1-5.5 + 5.2.1 + 6.9
-#   - hillslope_params.compute_hand_bins_tai_focused() for the edge list
+# See hillslope_params.compute_hand_bins_tai_focused() for the edge list
+# and the "HAND Binning and Lake Column" documentation page for rationale.
 N_ASPECT_BINS = 1
 N_LAND_BINS = 24
 N_LAKE_COLUMNS = 1
@@ -112,26 +116,27 @@ N_TOTAL_COLUMNS = N_ASPECT_BINS * N_LAND_BINS + N_LAKE_COLUMNS  # 25
 ASPECT_BINS = [(0, 360)]
 ASPECT_NAMES = ["All"]
 
-# Lake column parameters (locked 2026-05-04 — see audit Sections 5.1-5.5).
-# The lake-to-stream subsurface path is clamped to zero gradient under
-# the current osbs2 config (use_hillslope_routing=.false. + tdepth=0).
-# But the col-col Darcy gradient between the lowest land bin and the
-# lake (audit Section 1.1, Path A) is NOT clamped — its denominator is
-# d(Bin1) - d(Lake) and must stay positive to keep the gradient sign
-# correct. Under raw-HAND binning, Bin 1's DTND is small (~3 m on the
-# production domain), so we compute the lake's hill_distance dynamically
-# at the lake-construction step (LAKE_HILL_DISTANCE_FRACTION * Bin 1's
-# distance) rather than hardcoding it. See lake-column construction
-# block in main() and audit Sections 4.4 + 1.1.
-LAKE_HILL_ELEV_M = -6.0  # PI direction; deeper than deepest land bin mean (-5.13 m)
+# Lake column parameters.
+# The lake-to-stream subsurface path is clamped to zero gradient in the
+# routing-off configuration (use_hillslope_routing = .false., where the
+# stream depth tdepth is 0). But the column-to-column Darcy gradient
+# between the lowest land bin and the lake is NOT clamped: its
+# denominator is d(Bin1) - d(Lake) (CTSM SoilHydrologyMod) and must stay
+# positive to keep the gradient sign correct. Under raw-HAND binning,
+# Bin 1's DTND is small (~3 m on the production domain), so the lake's
+# hill_distance is computed at the lake-construction step
+# (LAKE_HILL_DISTANCE_FRACTION * Bin 1's distance) rather than hardcoded.
+# See the lake-column construction block in main().
+LAKE_HILL_ELEV_M = (
+    -6.0
+)  # design choice; deeper than the deepest land bin mean (-5.13 m)
 LAKE_HILL_DISTANCE_FRACTION = 0.5  # fraction of Bin 1's hill_distance used for lake
-LAKE_HILL_SLOPE = 0.0  # PI direction; "lake bottom" framing (water surface horizontal)
+LAKE_HILL_SLOPE = 0.0  # design choice; "lake bottom" framing (water surface horizontal)
 LAKE_HILL_ASPECT_DEG = 0.0  # inconsequential for flat lake column
 LAKE_HILL_BEDROCK_DEPTH_M = 0.0  # inert under Uniform soil profile method
 
 # Paths
-SCRIPT_DIR = Path(__file__).parent
-BASE_DIR = SCRIPT_DIR.parent.parent  # swenson/
+BASE_DIR = REPO_ROOT
 DATA_DIR = BASE_DIR / "data"
 
 # Mosaic paths — change all three for smoke test vs production
@@ -194,10 +199,10 @@ def compute_lake_perimeter(water_mask: np.ndarray, pixel_size: float) -> float:
 
     Underestimates the true polygon perimeter by ~5-10% (diagonals not
     counted). Adequate for the lake column's `hill_width` field, which is
-    mathematically inert under the current osbs2 configuration (routing off,
-    lake-to-stream subsurface gradient clamped to zero by the empty-stream
-    guard in SoilHydrologyMod). See docs/lake-column-ctsm-audit.md Section
-    5.3 for the full discussion. If routing is ever enabled, switch to a
+    mathematically inert in the routing-off configuration
+    (use_hillslope_routing = .false.; the lake-to-stream subsurface gradient
+    is clamped to zero by the empty-stream guard in CTSM's SoilHydrologyMod).
+    If routing is ever enabled, switch to a
     shapefile-based polygon perimeter (geopandas + shapely).
     """
     eroded = binary_erosion(water_mask > 0)
@@ -377,7 +382,7 @@ def create_hand_map_plot(
 def create_hillslope_params_plot(params: dict, output_path: Path) -> None:
     """Create hillslope parameters summary plot.
 
-    Single-aspect plot (Phase E.5). Each column is a bar; color encodes
+    Single-aspect plot. Each column is a bar; color encodes
     column type:
 
       - **Lake** (`lightskyblue`, #87CEFA): the prepended lake column at
@@ -497,7 +502,7 @@ def write_hillslope_netcdf(
     """
     Write hillslope parameters to CTSM-compatible NetCDF file.
 
-    Phase E.5 element ordering convention: elements[0] is the lake column
+    Element ordering convention: elements[0] is the lake column
     (chain index 1, terminal sink); elements[1..N] are the land columns in
     chain order (lowest land at index 1, ridge at the end). All columns share
     `hillslope_index = 1` (single-aspect setup). The chain topology is:
@@ -507,8 +512,8 @@ def write_hillslope_netcdf(
 
     `downhill_column_index` is `-9999` for the lake (terminal) and `i` for
     every land column at chain index `i+1` (drains to the previous chain
-    index). See docs/lake-column-ctsm-audit.md Sections 5.1 + 7.1 for
-    rationale.
+    index). The lake is first so that it is the terminal column of the
+    hillslope chain.
 
     Parameters
     ----------
@@ -536,13 +541,13 @@ def write_hillslope_netcdf(
     min_wavelength : float, optional
         FFT minimum wavelength filter (m) for metadata
     q01, q99 : float, optional
-        Phase E.5 outlier cutoffs in raw HAND (m). Stored as global attrs.
+        Outlier cutoffs in raw HAND (m). Stored as global attrs.
     n_pre_trim, n_post_trim : int, optional
         Pixel counts before/after the Q01/Q99 trim, for verifiability.
     nhill_implicit : float, optional
-        Per-rep-hillslope multiplier (Phase F prep, 2026-05-05). Stored as
-        a global attribute. See phases/E.5-bin-redesign.md 2026-05-05 log
-        entry for derivation.
+        Implicit number of representative hillslopes tiling the domain
+        (land area / per-rep land-bin area); used to rescale the lake
+        column to per-rep units. Stored as a global attribute.
     lake_area_total_m2 : float, optional
         Raw NWI total lake area in m^2, before per-rep rescale. Stored as
         a global attribute for traceability.
@@ -573,7 +578,7 @@ def write_hillslope_netcdf(
     column_index = np.zeros(n_columns, dtype=np.int32)
     downhill_column_index = np.zeros(n_columns, dtype=np.int32)
 
-    # Chain topology (Phase E.5):
+    # Chain topology:
     #   - Lake at i=0 -> column_index=1, downhill=-9999 (terminal sink)
     #   - Lowest land at i=1 -> column_index=2, downhill=1 (drains to lake)
     #   - Subsequent land at i=2..N -> column_index=i+1, downhill=i
@@ -581,7 +586,6 @@ def write_hillslope_netcdf(
     # NOTE: this assumes single-aspect (all columns share hillslope_index=1).
     # For multi-aspect configurations a compression step would be needed to
     # handle empty bins; not relevant at OSBS with 90M pixels and 1 aspect.
-    # See docs/osbs-pipeline-divergence-audit-260316.md issue #1.
     for i, elem in enumerate(elements):
         elevation[i] = elem["height"]
         distance[i] = elem["distance"]
@@ -607,14 +611,13 @@ def write_hillslope_netcdf(
     # the single aspect's percentage is always 100% — independent of how
     # area is distributed across the columns. Lake's fractional weight
     # within the landunit is computed downstream by CTSM via the per-column
-    # hill_area / total ratio (see audit Section 3); we don't pre-compute
-    # it here.
+    # hill_area / total ratio; it is not pre-computed here.
     assert n_aspects == 1, "Writer assumes single-aspect (see main() assert)."
     pct_hillslope = np.array([100.0])
 
-    # Placeholder — matches Swenson (all zeros). Under the current osbs2
-    # config (hillslope_soil_profile_method='Uniform'), CTSM never reads
-    # this field. Only matters if switched to 'FromFile'. See audit issue #2.
+    # Placeholder — matches Swenson (all zeros). With
+    # hillslope_soil_profile_method='Uniform' (the CTSM default used here),
+    # CTSM never reads this field. Only matters if switched to 'FromFile'.
     bedrock_depth = np.zeros(n_columns)
 
     print_progress(f"  Writing NetCDF: {output_path.name}")
@@ -622,7 +625,10 @@ def write_hillslope_netcdf(
     with nc.Dataset(output_path, "w", format="NETCDF4") as ds:
         # Global attributes
         ds.creation_date = datetime.now().strftime("%Y-%m-%d")
-        ds.source = "OSBS 1m NEON LIDAR processed with hpg-esm-tools/swenson pipeline"
+        ds.source = (
+            "OSBS 1 m NEON LiDAR; representative-hillslope pipeline "
+            "after Swenson & Lawrence (2025)"
+        )
         ds.conventions = "CF-1.6"
         ds.pixel_size_m = PIXEL_SIZE
         if lc_m is not None:
@@ -632,10 +638,9 @@ def write_hillslope_netcdf(
         if min_wavelength is not None:
             ds.fft_min_wavelength_m = float(min_wavelength)
 
-        # Phase E.5 metadata (locked design 2026-05-04). Recorded as global
-        # attrs so the cutoffs and method are reproducible per-run without
-        # reading them out of pipeline logs.
-        ds.bin_scheme = "Phase E.5 TAI-focused 24-bin (locked 2026-05-04)"
+        # Binning metadata. Recorded as global attrs so the cutoffs and
+        # method are reproducible per-run without reading pipeline logs.
+        ds.bin_scheme = "TAI-focused 24-bin raw-HAND scheme"
         ds.binning_input = "raw_hand = hand - (flooded_orig - pit_filled)"
         ds.outlier_method = "Q01/Q99 percentile trim, true discard"
         ds.n_land_bins = int(n_land_bins)
@@ -651,7 +656,7 @@ def write_hillslope_netcdf(
         ds.lake_column_at_index = 1
         ds.lake_hill_elev_m = float(LAKE_HILL_ELEV_M)
 
-        # Per-rep rescale traceability (Phase F prep, 2026-05-05). The lake
+        # Per-rep rescale traceability. The lake
         # column's CTSM-facing hill_area and hill_width are per-representative-
         # hillslope (rescaled by nhill_implicit); the *_total values record
         # the raw NWI sums so downstream tools can recover either form.
@@ -992,14 +997,12 @@ def main():
         f"  NWI water mask: {n_water:,} px ({100 * n_water / water_mask.size:.1f}%)"
     )
 
-    # Phase E.5: capture pre-water-lowering conditioning state to derive raw HAND.
+    # Capture the pre-water-lowering conditioning state to derive raw HAND.
     # The four-stage conditioning pipeline is: dem -> pit_filled -> flooded ->
     # (water-lowered) -> inflated. We need pit_filled and flooded BEFORE the
     # water-lowering line overwrites grid.flooded, so we materialize them here
     # unconditionally. dep_fill_arr = flooded_orig - pit_filled isolates the
     # depression-fill stage from the other (sub-cm) conditioning stages.
-    # See phases/E.5-bin-redesign.md "Pipeline implementation steps" subsection
-    # and docs/lake-column-ctsm-audit.md Section 6.2 for the decomposition.
     # Memory cost: ~720 MB peak (3 x ~240 MB float64 for 89M pixels).
     pit_filled_arr = np.array(grid.pit_filled)
     flooded_orig_arr = np.array(grid.flooded)
@@ -1117,7 +1120,7 @@ def main():
     print_progress(f"  Wide mask pixels (natural + lake): {n_wide:,}")
     print_progress(f"  Lake pixels with dummy channel_id: {n_dummy:,}")
 
-    # HAND/DTND using wide mask (hydrological DTND, Phase A UTM-aware)
+    # HAND/DTND using wide mask (hydrological DTND; UTM-aware pysheds fork)
     print_progress("  Computing HAND/DTND (wide mask)...")
     grid.compute_hand(
         "fdir",
@@ -1130,7 +1133,7 @@ def main():
     hand = np.array(grid.hand)
     dtnd = np.array(grid.dtnd)
 
-    # Phase E.5: derive raw HAND by removing the depression-fill component
+    # Derive raw HAND by removing the depression-fill component
     # of conditioning. Pixels in unmapped basins that fill_depressions raised
     # to spill elevation will have raw_hand < 0, reflecting their true depth
     # below stream level — these populate the FZ bins. Pixels never touched
@@ -1208,12 +1211,12 @@ def main():
 
     t0 = time.time()
 
-    # --- 5a: Filtering (Phase E.5 recipe) ---
+    # --- 5a: Filtering ---
     #
-    # See docs/lake-column-ctsm-audit.md Section 6.9 for the pixel-category
-    # table and filter rationale. Replaces the prior `(hand > 0)` shortcut,
-    # which silently misclassified streams routed through filled depressions
-    # (raw_hand < 0) into FZ bins.
+    # Removes NWI water, all stream-channel pixels, NaN, and DTND tail
+    # outliers before binning. An explicit channel filter is needed because
+    # a `(hand > 0)` shortcut would misclassify streams routed through
+    # filled depressions (raw_hand < 0) into flood-zone bins.
 
     # Flatten all fields
     hand_flat = hand.flatten()
@@ -1246,7 +1249,7 @@ def main():
     # DTND minimum clip (Swenson rh:699-700)
     dtnd_flat[dtnd_flat < SMALLEST_DTND_M] = SMALLEST_DTND_M
 
-    # Combined cleanup mask (Phase E.5). Drop lakes (water_mask), all stream
+    # Combined cleanup mask. Drop lakes (water_mask), all stream
     # channel pixels (channel_mask — catches streams in filled depressions
     # which have raw_hand < 0), NaN, and DTND tail outliers.
     valid_pre_trim = (
@@ -1256,13 +1259,12 @@ def main():
     n_pre_trim = int(valid_pre_trim.sum())
     print_progress(f"    Valid pre-Q01/Q99 trim: {n_pre_trim:,}")
 
-    # Phase E.5 outlier strategy (locked 2026-05-02): true-discard Q01/Q99
-    # trim on raw HAND. Cutoffs computed dynamically from the cleaned land
-    # population each run; expected ~-6.35 m / +17.02 m on the production
-    # domain (values from file c260505, post-E.6). The Q01/Q99 values
-    # double as the outermost edges of the 24-bin
-    # TAI-focused scheme. See phases/E.5-bin-redesign.md 2026-05-02 log
-    # entry for the formal defense.
+    # Outlier strategy: true-discard Q01/Q99 trim on raw HAND (pixels outside
+    # are dropped, not clipped into the end bins). Cutoffs are computed from
+    # the cleaned land population each run; ~-6.35 m / +17.02 m on the
+    # production domain. The Q01/Q99 values double as the outermost edges of
+    # the 24-bin TAI-focused scheme. Both tails are real terrain, and
+    # clipping them into sentinel bins would distort those bins' means.
     q01 = float(np.percentile(raw_hand_flat[valid_pre_trim], 1))
     q99 = float(np.percentile(raw_hand_flat[valid_pre_trim], 99))
     valid = valid_pre_trim & (raw_hand_flat >= q01) & (raw_hand_flat <= q99)
@@ -1292,15 +1294,14 @@ def main():
     area_flat = area_flat[valid]
     drainage_id_flat = drainage_id_flat[valid]
 
-    # --- 5b: HAND bins (Phase E.5: 24-bin TAI-focused, raw HAND) ---
+    # --- 5b: HAND bins (24-bin TAI-focused, raw HAND) ---
     #
-    # The locked scheme (compute_hand_bins_tai_focused) returns 25 hand-tuned
+    # The scheme (compute_hand_bins_tai_focused) returns 25 hand-tuned
     # edges with q01/q99 as the outermost edges. 12 FZ + 12 upland; 0.25 m
     # floor in the TAI core (LIDAR 2-sigma distinguishability rule). The
     # binning input is raw_hand, so FZ bins occupy raw_hand < 0 and upland
-    # bins occupy raw_hand > 0. See phases/E.5-bin-redesign.md "Working
-    # bin scheme" subsection for the per-bin density table and rationale.
-    print_progress("  Computing HAND bins (Phase E.5 TAI-focused)...")
+    # bins occupy raw_hand > 0.
+    print_progress("  Computing HAND bins (TAI-focused)...")
     hand_bounds = compute_hand_bins_tai_focused(q01, q99)
     assert len(hand_bounds) == N_LAND_BINS + 1, (
         f"Expected {N_LAND_BINS + 1} edges, got {len(hand_bounds)}"
@@ -1386,7 +1387,7 @@ def main():
         trap_width = trap["width"]
         trap_area = trap["area"]
 
-        # First pass: raw areas per bin (binning on raw_hand under Phase E.5)
+        # First pass: raw areas per bin (binning on raw_hand)
         bin_raw_areas = []
         bin_data = []
         for h_idx in range(N_LAND_BINS):
@@ -1424,7 +1425,7 @@ def main():
         fitted_areas = [trap_area * frac for frac in area_fractions]
 
         # Second pass: compute parameters.
-        # Note (Phase E.5): the Swenson `mean(hand) <= 0` skip guard from
+        # Note: the Swenson `mean(hand) <= 0` skip guard from
         # merit_regression.py:706-717 is intentionally NOT applied here. That
         # guard discards bins whose mean conditioned-HAND is non-positive — a
         # sensible filter when binning on `hand` (where 0 means stream
@@ -1507,35 +1508,35 @@ def main():
     print_progress(f"  Parameter computation time: {time.time() - t0:.1f} seconds")
 
     # =========================================================================
-    # Step 5d: Lake Column (Phase E.5 / Phase G integration, locked 2026-05-04)
+    # Step 5d: Lake Column
     # =========================================================================
     # Add one column representing the aggregate of NWI-mapped lake area as a
     # submerged "lake" column at chain index 1. Land columns shift up: former
     # col 1 (lowest land bin) becomes col 2, ..., col 24 becomes col 25.
     #
-    # Why col 1: preserves the existing 16-column `wetlandisfull` flag
-    # behavior in the PI's SourceMod (the `cold == ispval` column is processed
-    # FIRST in SurfaceWaterMod's loop, and subsequent columns reset the flag).
-    # Putting the lake at col 25 would accidentally activate that dormant
-    # flag, changing CTSM behavior compared to the 16-column baseline. See
-    # docs/lake-column-ctsm-audit.md Section 7.1.
+    # Why col 1: the terminal column (`cold == ispval`) is the chain bottom,
+    # and placing it first keeps it first in CTSM's SurfaceWaterMod column
+    # loop. A SurfaceWaterMod SourceMod used in our runs sets a
+    # `wetlandisfull` flag that later columns reset; putting the lake at
+    # col 25 would leave that flag active and change behavior relative to
+    # the default 16-column layout.
     #
     # Why hill_elev = -6.0 m: chain-bookkeeping value, not a physical lake
     # bottom. Constraint: lake hill_elev must be more negative than the
     # deepest land bin's mean (-5.13 m for bin 1 of the 24-bin scheme) to
     # satisfy CTSM chain monotonicity. Empirical lake geometry doesn't reach
-    # that depth (NWI mean -2.53 m, Lee 2023 spill 2.64 m), so the value is
-    # set 0.87 m below the floor with PI's blessing. Tuning deferred to model
-    # output. See docs/lake-column-ctsm-audit.md Section 5.2.1.
-    print_section("Step 5d: Lake Column (Phase E.5)")
+    # that depth (NWI mean -2.53 m, Lee et al. 2023 spill depth 2.64 m), so
+    # the value is set 0.87 m below the floor as a design choice. Tuning it
+    # toward a physical depth is left to model-output review.
+    print_section("Step 5d: Lake Column")
 
     lake_n_pixels = int(np.sum(water_mask > 0))
     lake_perimeter_m = compute_lake_perimeter(water_mask, PIXEL_SIZE)
 
-    # Compute lake hill_distance dynamically (Phase E.5 fix, 2026-05-04).
+    # Compute lake hill_distance dynamically.
     # The lowest land bin (params["elements"][0] at this point — lake hasn't
     # been prepended yet) drains directly into the lake. CTSM's col-col
-    # Darcy gradient (audit Section 1.1, Path A) divides by
+    # Darcy gradient (SoilHydrologyMod, interior-column branch) divides by
     # `d(Bin1) - d(Lake)` and is NOT clamped — the denominator must stay
     # positive to preserve gradient sign. Setting lake distance to half of
     # Bin 1's distance guarantees the constraint by construction, robustly
@@ -1544,7 +1545,7 @@ def main():
     lowest_land_distance_m = float(params["elements"][0]["distance"])
     lake_hill_distance_m = LAKE_HILL_DISTANCE_FRACTION * lowest_land_distance_m
 
-    # Per-representative-hillslope rescale (Phase F prep, 2026-05-05).
+    # Per-representative-hillslope rescale.
     #
     # Fixes lake column landunit weight: without rescale, the lake's raw
     # NWI total area (~822x larger than the largest land bin) gives it
@@ -1561,10 +1562,6 @@ def main():
     # spval) makes this internal to the pipeline only; with an explicit
     # mesh + use_hillslope_routing=.true., CTSM would recompute the same
     # number at runtime via nhill_per_landunit = grc%area / sum(hill_area).
-    #
-    # See phases/E.5-bin-redesign.md 2026-05-05 (decision rationale) and
-    # phases/G-ctsm-lake-representation.md 2026-05-05 (CTSM single-point-
-    # mode behavior, why this is the right fix).
     total_land_area_m2 = float(np.prod(dem.shape) - lake_n_pixels) * (PIXEL_SIZE**2)
     sum_land_bin_areas_m2 = float(sum(e["area"] for e in params["elements"]))
     nhill_implicit = total_land_area_m2 / sum_land_bin_areas_m2
@@ -1592,7 +1589,7 @@ def main():
     )
     print_progress(f"  Lake width total (1/2 perim): {lake_width_total_m:,.0f} m")
     print_progress(f"  Lake width per-rep:           {lake_hill_width_m:,.1f} m")
-    print_progress(f"  Lake hill_elev (locked 2026-05-04): {LAKE_HILL_ELEV_M} m")
+    print_progress(f"  Lake hill_elev: {LAKE_HILL_ELEV_M} m")
     print_progress(
         f"  Lake hill_distance: {lake_hill_distance_m:.3f} m  "
         f"({LAKE_HILL_DISTANCE_FRACTION} x Bin 1's {lowest_land_distance_m:.3f} m)"
@@ -1642,11 +1639,10 @@ def main():
     # Stream slope from network (validated approach)
     stream_slope_val = net_stats["slope"]
 
-    # Stream depth/width: Swenson power laws (rh:1104-1114). Kept as-is per
-    # PI decision (#4, 2026-03-30): osbs2 runs with use_hillslope_routing=
-    # .false., so these values are never read by CTSM under the current
-    # configuration. Refining them is deferred until routing is ever
-    # enabled.
+    # Stream depth/width: Swenson power laws (rh:1104-1114), kept as interim
+    # placeholders. With use_hillslope_routing = .false. these values are
+    # never read by CTSM. Refine them (field data or regional relationships)
+    # before enabling routing.
     stream_depth = 0.001 * total_area_m2**0.4
     stream_width = 0.001 * total_area_m2**0.6
 
@@ -1699,7 +1695,7 @@ def main():
         f.write("=" * 60 + "\n\n")
         f.write(f"Input: {MOSAIC_PATH}\n")
         f.write(f"Region: {dem.shape} pixels\n")
-        f.write(f"Resolution: {PIXEL_SIZE} m (Phase B: no subsampling)\n\n")
+        f.write(f"Resolution: {PIXEL_SIZE} m (no subsampling)\n\n")
 
         f.write("Spatial Scale Analysis:\n")
         f.write("-" * 40 + "\n")
@@ -1721,7 +1717,7 @@ def main():
         )
         f.write(f"  Stream slope: {stream_slope_val:.6f} m/m\n\n")
 
-        f.write("HAND (Phase E.5: bin on raw_hand = hand - dep_fill):\n")
+        f.write("HAND (binned on raw_hand = hand - dep_fill):\n")
         f.write("-" * 40 + "\n")
         f.write(
             f"  Conditioned-HAND positive range: 0 - {np.max(hand_positive):.1f} m\n"
@@ -1733,9 +1729,7 @@ def main():
         f.write(f"  Pixels post-trim: {n_post_trim:,}\n")
         f.write(f"  Land bin edges (24 bins): {hand_bounds.tolist()}\n\n")
 
-        f.write(
-            "Lake Column (Phase E.5, chain index 1; per-rep rescaled 2026-05-05):\n"
-        )
+        f.write("Lake Column (chain index 1; per-rep rescaled):\n")
         f.write("-" * 60 + "\n")
         f.write(
             f"  nhill_implicit:     {nhill_implicit:.1f}  (rep-hillslope multiplier)\n"

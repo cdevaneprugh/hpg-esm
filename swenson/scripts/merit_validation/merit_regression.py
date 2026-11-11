@@ -7,6 +7,20 @@ Validates the pysheds fork's geographic CRS code path by:
 2. Computing 6 hillslope parameters for a known MERIT gridcell
 3. Comparing to Swenson's published data
 
+Inputs (place under <repo root>/data/):
+  - merit/n30w095_dem.tif: MERIT DEM tile (http://hydro.iis.u-tokyo.ac.jp/~yamadai/MERIT_DEM/)
+  - reference/hillslopes_0.9x1.25_c240416.nc: Swenson & Lawrence (2024)
+    global hillslope file (https://doi.org/10.5065/w01j-y441)
+
+Line references of the form "rh:N" and "tu:N" point to representative_hillslope.py
+and terrain_utils.py in Swenson's Representative_Hillslopes repository.
+
+Usage:
+    python scripts/merit_validation/merit_regression.py
+
+Environment variables:
+    PYSHEDS_DIR: Path to the pysheds fork (default: <repo root>/pysheds)
+
 Expected runtime: ~10-20 min, 48GB RAM.
 Exit code: 0 on PASS, 1 on FAIL.
 """
@@ -21,11 +35,19 @@ import numpy as np
 import rasterio
 import xarray as xr
 from pyproj import Proj as PyprojProj
-from pysheds.pgrid import Grid
 from rasterio.windows import from_bounds
 
-from spatial_scale import identify_spatial_scale_laplacian_dem
-from hillslope_params import (
+# Repository root (the directory that holds scripts/ and data/)
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Add the pysheds fork to the path (git submodule at the repo root by default)
+PYSHEDS_DIR = os.environ.get("PYSHEDS_DIR", os.path.join(REPO_ROOT, "pysheds"))
+sys.path.insert(0, PYSHEDS_DIR)
+
+from pysheds.pgrid import Grid  # noqa: E402
+
+from spatial_scale import identify_spatial_scale_laplacian_dem  # noqa: E402
+from hillslope_params import (  # noqa: E402
     RE,
     get_aspect_mask,
     compute_hand_bins,
@@ -40,11 +62,8 @@ from hillslope_params import (
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-SWENSON_DIR = "/blue/gerber/cdevaneprugh/hpg-esm-tools/swenson"
-MERIT_DEM = os.path.join(SWENSON_DIR, "data/merit/n30w095_dem.tif")
-PUBLISHED_NC = os.path.join(
-    SWENSON_DIR, "data/reference/hillslopes_0.9x1.25_c240416.nc"
-)
+MERIT_DEM = os.path.join(REPO_ROOT, "data/merit/n30w095_dem.tif")
+PUBLISHED_NC = os.path.join(REPO_ROOT, "data/reference/hillslopes_0.9x1.25_c240416.nc")
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 
 # Target gridcell (0.9 x 1.25 degree)
@@ -56,19 +75,18 @@ TARGET_CENTER_LAT = 32.5131
 # FFT regions: 3 center crops + full tile at native resolution
 FFT_REGION_SIZES = [500, 1000, 3000]
 
-# Expected correlations (tolerance 0.01)
-# Width and area_fraction updated after fixing w^2→w^1 polynomial weighting
-# to match Swenson's _fit_polynomial (see area_fraction_research.md, Test I).
-# Height, slope, width, area_fraction updated after switching compute_hand
-# to use inflated DEM (matches Swenson rh:1685). See dem_conditioning_todo.md item 3.
-# Slope, distance, aspect, width, area_fraction updated after adding catchment-level
-# aspect averaging (Swenson rh:1725-1751). See dem_conditioning_todo.md item 4.
-# Width, area_fraction updated after fixing n_hillslopes array indexing bug
-# (Finding M): drainage_id was indexed from the full expanded grid instead of
-# the extracted gridcell, producing wrong unique counts. See full_pipeline_audit.md.
-# Height, distance, width, area_fraction updated after adding DTND tail removal
-# (Swenson rh:665-676, tu:286-296). Tail removal now beneficial (+0.0025 width,
-# +0.0023 area_fraction). See full_pipeline_audit.md #26.
+# Expected correlations (tolerance 0.01). The baseline was updated as the
+# implementation was aligned with Swenson's code:
+#   - width and area_fraction: polynomial weighting w^2 -> w^1, matching
+#     Swenson's _fit_polynomial
+#   - height, slope, width, area_fraction: compute_hand on the inflated DEM
+#     (Swenson rh:1685)
+#   - slope, distance, aspect, width, area_fraction: catchment-level aspect
+#     averaging (Swenson rh:1725-1751)
+#   - width, area_fraction: n_hillslopes counted from drainage_id within the
+#     extracted gridcell, not the full expanded grid
+#   - height, distance, width, area_fraction: DTND tail removal
+#     (Swenson rh:665-676, tu:286-296; +0.0025 width, +0.0023 area_fraction)
 EXPECTED = {
     "height": 0.9979,
     "distance": 0.9992,
@@ -471,7 +489,7 @@ def compute_hillslope_params(dem_path: str, accum_threshold: int) -> dict:
 
     # --- Stream network length + slope (Swenson rh:1655-1673) ---
     # river_network_length_and_slope accesses self.inflated_dem (pgrid.py:3269)
-    # and self.acc (pgrid.py:3284) by hardcoded attribute name. Our pipeline
+    # and self.acc (pgrid.py:3284) by hardcoded attribute name. This pipeline
     # stores the inflated DEM as grid.inflated, so alias it.
     grid.inflated_dem = grid.inflated
     print("  Computing network length and slope...")
@@ -817,7 +835,7 @@ def compare_to_published(our_params: dict, published_path: str) -> dict:
     }
     ds.close()
 
-    # Extract our 16-element vectors
+    # Extract the computed 16-element vectors
     our = {name: np.array([e[name] for e in our_params["elements"]]) for name in pub}
 
     correlations = {}
@@ -862,9 +880,7 @@ def compare_to_published(our_params: dict, published_path: str) -> dict:
 # ---------------------------------------------------------------------------
 def get_pysheds_commit() -> str:
     """Get short commit hash of pysheds fork."""
-    pysheds_fork = os.environ.get(
-        "PYSHEDS_FORK", "/blue/gerber/cdevaneprugh/pysheds_fork"
-    )
+    pysheds_fork = PYSHEDS_DIR
     try:
         import subprocess
 

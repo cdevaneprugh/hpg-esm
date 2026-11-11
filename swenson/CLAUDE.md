@@ -224,7 +224,7 @@ Our pysheds fork: `$BLUE/pysheds_fork` (env var: `$PYSHEDS_FORK`)
 
 **Branches:**
 - `master` - synced with upstream
-- `uf-development` - our development branch
+- `uf-osbs` - our development branch (renamed from `uf-development` 2026-11-11 to match the NCAR-NEON fork)
 
 **To use:** Run `pysheds-env` before running scripts (adds to PYTHONPATH).
 

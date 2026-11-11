@@ -2,14 +2,16 @@
 
 Validates the pysheds fork's geographic CRS code path by computing hillslope
 parameters for a known MERIT DEM gridcell and comparing to Swenson's published
-data. Run this after any changes to `$PYSHEDS_FORK/pysheds/pgrid.py`.
+data. Run this after any changes to the pysheds fork's `pysheds/pgrid.py`.
 
 ## Input Data
 
-| File | Description |
-|------|-------------|
-| `data/merit/n30w095_dem.tif` | MERIT DEM tile (90m, geographic CRS) |
-| `data/reference/hillslopes_0.9x1.25_c240416.nc` | Swenson published hillslope parameters |
+Paths are relative to the repository root. Neither file is redistributed here.
+
+| File | Description | Source |
+|------|-------------|--------|
+| `data/merit/n30w095_dem.tif` | MERIT DEM tile (90m, geographic CRS) | [MERIT DEM](http://hydro.iis.u-tokyo.ac.jp/~yamadai/MERIT_DEM/) |
+| `data/reference/hillslopes_0.9x1.25_c240416.nc` | Swenson published hillslope parameters | [doi:10.5065/w01j-y441](https://doi.org/10.5065/w01j-y441) |
 
 ## What It Does
 
@@ -59,12 +61,17 @@ All 6 must be within 0.01 of expected, and Lc within 5% of 763m.
 
 ## Usage
 
+From the repository root:
+
 ```bash
-cd $SWENSON
-sbatch scripts/merit_validation/merit_regression.sh
+python scripts/merit_validation/merit_regression.py
 ```
 
-Expected runtime: ~10-20 min, 48GB RAM.
+The pysheds fork is found at `<repo root>/pysheds` (the git submodule); set
+`PYSHEDS_DIR` to use a copy elsewhere.
+
+Expected runtime: ~10-20 min, 48GB RAM. On a cluster, submit the command
+above through your batch scheduler with at least that much memory.
 
 ## Output
 
@@ -74,4 +81,3 @@ Written to `scripts/merit_validation/output/`:
 |------|---------|
 | `results.json` | Machine-readable results with pass/fail per parameter |
 | `summary.txt` | Human-readable summary table |
-| `merit_regression_<jobid>.log` | SLURM job output |

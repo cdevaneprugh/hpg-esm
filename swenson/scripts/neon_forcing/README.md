@@ -1,67 +1,93 @@
-# NEON → DATM forcing pipeline (Phase I)
+# NEON → DATM forcing pipeline
 
-Builds site-specific NEON atmospheric forcing for OSBS by running NEON's
-NCAR-NEON generator (`flow.api.clm.R`) on HiPerGator, to replace the coarse
-CRUNCEPv7 reanalysis in the operative CTSM case. The raw NEON download **and** all
-processing run **on** HiPerGator — a NEON API token lifts the `/data/` block from the
-cluster (see `../../phases/I-neon-forcing.md` §12).
+Builds site-specific atmospheric forcing for CTSM at OSBS from the NEON flux-tower
+record, using NCAR-NEON's generator (`flow.api.clm.R`) run fully offline. The
+NCAR-NEON fork lives at the repository root as a git submodule (`NCAR-NEON/`).
 
-See `../../docs/neon-forcing-pipeline-hipergator.md` for the full plan and
-`../../phases/I-neon-forcing.md` for phase tracking.
+The pipeline has two steps: download the raw NEON tower products into a local
+archive, then run the generator against that archive with no network access. A
+post-processing step repairs the 2017 precipitation gap. Method and verification
+are described on the documentation site's *NEON Atmospheric Forcing* page.
 
 ## Files
 
-**`setup/`** — one-time conda-env build:
+**`setup/`** — one-time conda environment build:
 
 | File | Purpose |
 |------|---------|
 | `setup/environment.yml` | conda spec for the `neon-forcing` env (r-base **4.2** + conda-satisfiable packages + toolchain; source-only packages built by `install_source_pkgs.R`) |
-| `setup/build_env.sh` | Build the env — conda solve → source-install → smoke test (audits compiler ABI) |
-| `setup/install_source_pkgs.R` | Installs the R packages on no conda channel (`neonUtilities`, `REddyProc`, `eddy4R.base`/`qaqc` @898a72d, `NEON.gf`) from the v4-era CRAN snapshots |
-| `setup/Makevars.conda` | Lenient C flags (`-std=gnu17` …) so old snapshot packages compile with conda's modern gcc; wired in via `R_MAKEVARS_USER` |
+| `setup/build_env.sh` | Builds the env: conda solve → source install → smoke test (checks the compiler is conda's) |
+| `setup/install_source_pkgs.R` | Installs the R packages on no conda channel (`neonUtilities`, `REddyProc`, `eddy4R.base`/`qaqc` @898a72d, `NEON.gf`) from dated CRAN snapshots |
+| `setup/Makevars.conda` | Lenient C flags (`-std=gnu17` …) so the older snapshot packages compile with conda's modern gcc; wired in via `R_MAKEVARS_USER` |
 
-**Pipeline** — run repeatedly (in the `neon-forcing` env):
+**Pipeline** (run in the `neon-forcing` env unless noted):
 
 | File | Purpose |
 |------|---------|
-| `download_raw.R` + `run_download.sh` | **Step 1**: authenticated raw pull → shared archive `/blue/gerber/earth_models/neon/raw/OSBS` (idempotent; scope via `NEON_START`/`NEON_END`) |
-| `run_forcing.sh` | **Step 2**: offline `flow.api.clm.R` (the fork) → DATM forcing NetCDFs under `data/datm/neon_OSBS/custom/` |
-| `size_manifest.R` | full-pull size probe (metadata-only) |
-| `neon_v4_regression.py` | validation vs pre-built v4 (fqc-partitioned; run in the `ctsm` env) |
-| `neon_forcing_qc.py` | **I5** whole-record QC — structural / gap-fill / physical-sanity / climatology → `results.json` + `summary.txt` + PASS/FAIL + plots (`ctsm` env) |
-| `splice_2017_precip.py` | **I5** 2017 precip recovery — splices the secondary tipping-bucket gauge (DP1.00045) into the six 2017 gap months when the primary was down (post-processing, no source edit; flags `PRECTmms_fqc=5`) |
-| `smoke_compare_v4.py` | **I6/I7** ingestion-smoke output check — CLM h0a output of the custom-forcing smoke vs the v4 smoke over their 2018-2019 overlap (forcing-driven fields must match; prognostic differ by spinup) → 6-panel PNG (`ctsm` env) |
-| `output/` | comparison results — `results.json`, `summary.txt`, scatter PNG (gitignored) |
+| `download_raw.R` | **Step 1**: raw NEON download → `data/neon_raw/OSBS/` (idempotent; scope with `NEON_START` / `NEON_END`) |
+| `../../NCAR-NEON/TowerTools_ForcingData/flow.api.clm.R` | **Step 2**: offline generator → monthly DATM NetCDFs under `data/datm/neon_OSBS/custom/OSBS/atm/` |
+| `splice_2017_precip.py` | **Step 3**: fills the 2017 Jul–Dec primary-gauge outage from the secondary tipping-bucket gauge (DP1.00045); post-processing only, flags `PRECTmms_fqc = 5` (main Python env) |
 
-**Environment note:** this is a **reconstruction of NEON's v4-era stack** (2021), not
-a modern build. `r-base` is pinned to **4.2** because `ffbase` (a hard `eddy4R.base`
-dependency) is archived and will not build on newer R; the source layer resolves
-against the four dated CRAN snapshots the v4 `renv.lock` used, and `Makevars.conda`
-lets that old C compile under conda's gcc 15. Chosen for fidelity to the pre-built v4
-forcing (the I4 comparison target). Full rationale in the plan doc. **Built + smoke-tested
-2026-07-29** (all 16 packages load).
+**Environment note:** this is a reconstruction of the software stack NCAR-NEON's
+v4 forcing release was built with, not a modern build. `r-base` is pinned to
+**4.2** because `ffbase` (a hard `eddy4R.base` dependency) is archived and will not
+build on newer R; the source layer resolves against the four dated CRAN snapshots
+NCAR-NEON's v4 `renv.lock` used, and `Makevars.conda` lets that older C code compile
+under conda's gcc. The aim is fidelity to the pre-built v4 forcing.
 
-## Build the environment
+## 1. Build the environment
+
+Needs conda on `PATH`, internet access, and some CPU time for source compiles. On
+an HPC cluster, use an interactive compute session rather than a login node, and
+do not load system compiler modules.
 
 ```bash
-# from an interactive dev session with internet egress + CPU headroom, e.g.
-#   srun --partition=hpg-dev --cpus-per-task=4 --mem=16gb --time=02:00:00 --pty bash
-cd $SWENSON
+git submodule update --init          # fetches NCAR-NEON/ (holds NEON.gf + the generator)
 bash scripts/neon_forcing/setup/build_env.sh
+conda activate neon-forcing
 ```
 
-Prerequisite: the NCAR-NEON repo cloned at `/blue/gerber/cdevaneprugh/ncar-neon`
-(holds `gapFilling/pack/NEON.gf` and `TowerTools_ForcingData/flow.api.clm.R`).
+`build_env.sh` uses `NCAR-NEON/` at the repository root; set `NCAR_NEON_DIR` to use
+a clone elsewhere.
 
-The build audits that R's compiler resolves to conda's
-(`x86_64-conda-linux-gnu-cc`, not lmod gcc) and smoke-tests that all 16 required
-packages load.
+## 2. Download the raw tower data
 
-## Related
+```bash
+export NEON_TOKEN=<token>            # optional; needed where NEON's /data/ endpoint returns 403
+Rscript scripts/neon_forcing/download_raw.R
+```
 
-| Resource | Location |
-|----------|----------|
-| Full pipeline plan | `../../docs/neon-forcing-pipeline-hipergator.md` |
-| Phase tracking | `../../phases/I-neon-forcing.md` |
-| Pre-built v4 (comparison reference) | `../../data/datm/neon_OSBS/v4/OSBS/` |
-| NCAR-NEON generator | `/blue/gerber/cdevaneprugh/ncar-neon/TowerTools_ForcingData/flow.api.clm.R` |
+Full record (2016-08 → 2025-06, RELEASE-2026) is ~11 GB of zips. Set
+`NEON_DIRDNLD` to put the archive somewhere other than `data/neon_raw/OSBS`.
+
+## 3. Generate the forcing
+
+Run the generator in annual windows (REddyProc's gap-filling needs at least 90 days
+of flux data, so monthly windows fail). It is configured entirely by environment
+variables:
+
+```bash
+export METHPARAFLOW=1                          # read the settings below from the environment
+export SITE=OSBS
+export DATEBGN=2018-01-01 DATEEND=2018-12-31   # one annual window per run
+export DIROUT="$PWD/data/datm/neon_OSBS/custom"
+export NEON_DIRDNLD="$PWD/data/neon_raw/OSBS"  # the archive from step 2
+export LOWMEM=FALSE                            # LOWMEM=TRUE is broken upstream
+export TMPDIR=/path/with/space                 # working copies of the zips go here
+Rscript NCAR-NEON/TowerTools_ForcingData/flow.api.clm.R
+```
+
+Each annual window needs roughly 32–64 GB of memory. On a cluster, submit the
+command through your batch scheduler.
+
+## 4. Repair the 2017 precipitation gap
+
+```bash
+python scripts/neon_forcing/splice_2017_precip.py            # dry run
+python scripts/neon_forcing/splice_2017_precip.py --apply    # writes the six 2017 files (backs them up first)
+```
+
+## Using the forcing in CTSM
+
+A cycled spinup on this forcing needs `dtlimit = -1` on both NEON streams in
+`user_nl_datm_streams`; without it, CDEPS stops at the cycle boundary.
